@@ -58,6 +58,7 @@ Create a `.env.local` file in the root directory with the following variables:
 NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID=your_walletconnect_project_id
 NEXT_PUBLIC_DRPC_API_KEY=your_drpc_api_key
 COINMARKETCAP_API_KEY=your_coinmarketcap_api_key
+ALCHEMY_API_KEY=your_alchemy_api_key
 ```
 
 See `.env.local.example` for reference.
@@ -67,6 +68,7 @@ See `.env.local.example` for reference.
 - **WalletConnect Project ID**: Get from [WalletConnect Cloud](https://cloud.walletconnect.com/)
 - **dRPC API Key**: Get from [dRPC](https://drpc.org/)
 - **CoinMarketCap API Key**: Get from [CoinMarketCap API](https://coinmarketcap.com/api/)
+- **Alchemy API Key**: Get from [Alchemy](https://dashboard.alchemy.com/). Enable Ethereum, Arbitrum and Base for the app
 
 ## Contributing
 

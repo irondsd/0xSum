@@ -12,6 +12,7 @@
   - `NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID`
   - `NEXT_PUBLIC_DRPC_API_KEY`
   - `COINMARKETCAP_API_KEY`
+  - `ALCHEMY_API_KEY` (Ethereum, Arbitrum and Base must be enabled for the Alchemy app)
 
 ## High-level architecture
 - **Next.js App Router** in `src/app`: `layout.tsx` wraps `ThemeProvider`, `SettingsProvider`, and `Web3Provider` with shared `Header`/`Footer`; `page.tsx` renders the main `Portfolio`.

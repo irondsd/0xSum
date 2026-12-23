@@ -6,25 +6,22 @@ import { TOKEN_ADDRESSES } from '@/config/tokens';
 import { normalizeTokenSymbol } from '@/utils/normalizeTokenSymbol';
 import type { TokenDelta, TransactionRow, TransactionsResponse } from '@/types/transactions';
 
-// Blockscout public instances expose an Etherscan-compatible API
-// (module=account) for free, without an API key
-const BLOCKSCOUT_HOSTS: Record<number, string> = {
-  1: 'https://eth.blockscout.com',
-  42161: 'https://arbitrum.blockscout.com',
-  8453: 'https://base.blockscout.com',
+const ALCHEMY_NETWORKS: Record<number, string> = {
+  1: 'eth-mainnet',
+  42161: 'arb-mainnet',
+  8453: 'base-mainnet',
 };
 
 const PAGE_SIZE = 15;
-// raw records fetched per stream (account × chain × endpoint) per round
-const FETCH_OFFSET = 50;
+// raw records fetched per stream (account × chain × direction) per round
+const MAX_COUNT = 250;
 const MAX_ADDRESSES = 10;
-// extra fetch rounds when known-token activity is sparse relative to raw activity
+// extra fetch rounds when emittable activity is sparse
 const MAX_ROUNDS = 3;
-// stay well within public instance rate limits (applied per host)
-const RATE_LIMIT_BATCH = 5;
+// free tier throughput is limited per second across all networks
+const RATE_LIMIT_BATCH = 4;
 const RATE_LIMIT_INTERVAL_MS = 1100;
-// Blockscout occasionally hangs on txlistinternal for busy accounts —
-// give up on the individual call rather than stalling the page
+const MAX_ATTEMPTS = 4;
 const REQUEST_TIMEOUT_MS = 10_000;
 // don't start extra rounds once the response has taken this long
 const TIME_BUDGET_MS = 25_000;
@@ -32,31 +29,29 @@ const LATEST_BLOCK = 999999999;
 
 export const maxDuration = 60;
 
-// Only chains with both a known-token list and a Blockscout instance are scanned
+// Only chains with both a known-token list and an Alchemy network are scanned
 const TX_CHAINS = Object.keys(TOKEN_ADDRESSES)
   .map(Number)
-  .filter((chainId) => chainId in BLOCKSCOUT_HOSTS) as SupportedChain[];
+  .filter((chainId) => chainId in ALCHEMY_NETWORKS) as SupportedChain[];
 
-const KNOWN_TOKENS: Record<number, Set<string>> = Object.fromEntries(
-  TX_CHAINS.map((chainId) => [chainId, new Set(TOKEN_ADDRESSES[chainId].map((a) => a.toLowerCase()))]),
-);
+// Alchemy ANDs fromAddress and toAddress, so each direction is its own request
+const DIRECTIONS = ['fromAddress', 'toAddress'] as const;
+type Direction = (typeof DIRECTIONS)[number];
 
-const ACTIONS = ['tokentx', 'txlist', 'txlistinternal'] as const;
-type EtherscanAction = (typeof ACTIONS)[number];
-
-type EtherscanTx = {
-  blockNumber: string;
-  timeStamp: string;
-  hash?: string;
-  // txlistinternal entries carry the parent hash under a different name
-  transactionHash?: string;
+type AlchemyTransfer = {
+  blockNum: string;
+  hash: string;
   from: string;
-  to: string;
-  value: string;
-  contractAddress?: string;
-  tokenSymbol?: string;
-  tokenDecimal?: string;
-  isError?: string;
+  to: string | null;
+  asset: string | null;
+  category: 'external' | 'internal' | 'erc20';
+  rawContract: { value: string | null; decimal: string | null };
+  metadata: { blockTimestamp: string };
+};
+
+type AlchemyResponse = {
+  result?: { transfers: AlchemyTransfer[]; pageKey?: string };
+  error?: { code: number; message: string };
 };
 
 type Transfer = {
@@ -77,8 +72,8 @@ type StreamResult = {
   oldestTimestamp: number;
   oldestBlock: number;
   transfers: Transfer[];
-  // upstream error or timeout: no data this round, but the chain must not be
-  // treated as exhausted
+  // upstream error or timeout: the chain is skipped this round, but must not
+  // be treated as exhausted
   failed?: boolean;
 };
 
@@ -111,33 +106,51 @@ function decodeCursor(raw: string): Cursor | null {
   }
 }
 
-async function blockscoutFetch(
+async function fetchTransfers(
   chainId: SupportedChain,
-  params: Record<string, string>,
-  attempt = 0,
-): Promise<EtherscanTx[]> {
-  const search = new URLSearchParams(params);
-  const res = await fetch(`${BLOCKSCOUT_HOSTS[chainId]}/api?${search}`, {
+  account: Address,
+  direction: Direction,
+  endblock: number,
+  attempt = 1,
+): Promise<{ transfers: AlchemyTransfer[]; pageKey?: string }> {
+  const apiKey = process.env.ALCHEMY_API_KEY;
+  if (!apiKey) throw new Error('ALCHEMY_API_KEY is not set');
+
+  const res = await fetch(`https://${ALCHEMY_NETWORKS[chainId]}.g.alchemy.com/v2/${apiKey}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'alchemy_getAssetTransfers',
+      params: [
+        {
+          fromBlock: '0x0',
+          toBlock: endblock === LATEST_BLOCK ? 'latest' : `0x${endblock.toString(16)}`,
+          [direction]: account,
+          category: ['external', 'internal', 'erc20'],
+          // only applies to erc20 transfers, native ones are returned regardless
+          contractAddresses: TOKEN_ADDRESSES[chainId],
+          excludeZeroValue: true,
+          withMetadata: true,
+          order: 'desc',
+          maxCount: `0x${MAX_COUNT.toString(16)}`,
+        },
+      ],
+    }),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
-  if (res.status === 429 && attempt < 2) {
-    await sleep(RATE_LIMIT_INTERVAL_MS);
-    return blockscoutFetch(chainId, params, attempt + 1);
-  }
-  if (!res.ok) throw new Error(`Blockscout HTTP ${res.status}`);
-  const body = (await res.json()) as { status: string; message: string; result: EtherscanTx[] | string };
+  const body = (await res.json().catch(() => null)) as AlchemyResponse | null;
 
-  if (Array.isArray(body.result)) return body.result;
-
-  const msg = typeof body.result === 'string' ? body.result : body.message;
-  if (attempt < 2 && msg?.toLowerCase().includes('rate limit')) {
-    await sleep(RATE_LIMIT_INTERVAL_MS);
-    return blockscoutFetch(chainId, params, attempt + 1);
+  if ((res.status === 429 || body?.error?.code === 429) && attempt < MAX_ATTEMPTS) {
+    await sleep(RATE_LIMIT_INTERVAL_MS * attempt);
+    return fetchTransfers(chainId, account, direction, endblock, attempt + 1);
   }
-  throw new Error(`Blockscout error: ${msg}`);
+  if (!res.ok || !body?.result) throw new Error(`Alchemy HTTP ${res.status}: ${body?.error?.message ?? 'no result'}`);
+  return body.result;
 }
 
-// Run tasks in small batches spaced out to respect the 5 req/s free tier
+// Run tasks in small batches spaced out to respect the free tier throughput
 async function throttledAll<T>(tasks: (() => Promise<T>)[]): Promise<T[]> {
   const results: T[] = [];
   for (let i = 0; i < tasks.length; i += RATE_LIMIT_BATCH) {
@@ -151,81 +164,54 @@ async function throttledAll<T>(tasks: (() => Promise<T>)[]): Promise<T[]> {
   return results;
 }
 
+const toTimestamp = (tx: AlchemyTransfer) => Math.floor(Date.parse(tx.metadata.blockTimestamp) / 1000);
+
 function toTransfers(
-  txs: EtherscanTx[],
+  txs: AlchemyTransfer[],
   chainId: SupportedChain,
   account: Address,
-  action: EtherscanAction,
+  direction: Direction,
 ): Transfer[] {
-  const transfers: Transfer[] = [];
-  const accountLower = account.toLowerCase();
+  const native = NATIVE_TOKENS[chainId];
 
-  for (const tx of txs) {
-    const hash = tx.hash || tx.transactionHash;
-    if (!hash || tx.value === '0') continue;
-    const from = tx.from?.toLowerCase();
-    const to = tx.to?.toLowerCase();
+  return txs.flatMap((tx) => {
     // a self-send nets to zero
-    if (from === to) continue;
+    if (!tx.rawContract.value || tx.from === tx.to) return [];
 
-    let symbol: string;
-    let decimals: number;
-
-    if (action === 'tokentx') {
-      if (!tx.contractAddress || !KNOWN_TOKENS[chainId].has(tx.contractAddress.toLowerCase())) continue;
-      symbol = normalizeTokenSymbol(tx.tokenSymbol || '');
-      decimals = Number(tx.tokenDecimal ?? 18);
-    } else {
-      if (tx.isError === '1') continue;
-      const native = NATIVE_TOKENS[chainId];
-      symbol = native.symbol.toLowerCase();
-      decimals = native.decimals;
-    }
-
-    const value = BigInt(tx.value);
-    transfers.push({
+    const isToken = tx.category === 'erc20';
+    const value = BigInt(tx.rawContract.value);
+    return {
       chainId,
-      blockNumber: Number(tx.blockNumber),
-      timestamp: Number(tx.timeStamp),
-      hash,
+      blockNumber: Number(tx.blockNum),
+      timestamp: toTimestamp(tx),
+      hash: tx.hash,
       account,
-      symbol,
-      decimals,
-      delta: to === accountLower ? value : -value,
-    });
-  }
-
-  return transfers;
+      symbol: isToken ? normalizeTokenSymbol(tx.asset ?? '') : native.symbol.toLowerCase(),
+      decimals: isToken ? Number(tx.rawContract.decimal ?? 18) : native.decimals,
+      delta: direction === 'toAddress' ? value : -value,
+    };
+  });
 }
 
 async function fetchStream(
   chainId: SupportedChain,
   account: Address,
-  action: EtherscanAction,
+  direction: Direction,
   endblock: number,
 ): Promise<StreamResult> {
   try {
-    const txs = await blockscoutFetch(chainId, {
-      module: 'account',
-      action,
-      address: account,
-      startblock: '0',
-      endblock: String(endblock),
-      page: '1',
-      offset: String(FETCH_OFFSET),
-      sort: 'desc',
-    });
+    const { transfers: txs, pageKey } = await fetchTransfers(chainId, account, direction, endblock);
 
     const oldest = txs[txs.length - 1];
     return {
       chainId,
-      full: txs.length >= FETCH_OFFSET,
-      oldestTimestamp: oldest ? Number(oldest.timeStamp) : 0,
-      oldestBlock: oldest ? Number(oldest.blockNumber) : 0,
-      transfers: toTransfers(txs, chainId, account, action),
+      full: !!pageKey && !!oldest,
+      oldestTimestamp: oldest ? toTimestamp(oldest) : 0,
+      oldestBlock: oldest ? Number(oldest.blockNum) : 0,
+      transfers: toTransfers(txs, chainId, account, direction),
     };
   } catch (error) {
-    console.warn(`transactions: ${action} for ${account} on chain ${chainId} failed:`, error);
+    console.warn(`transactions: ${direction} for ${account} on chain ${chainId} failed:`, error);
     return { chainId, full: false, oldestTimestamp: 0, oldestBlock: 0, transfers: [], failed: true };
   }
 }
@@ -293,23 +279,23 @@ export async function GET(req: NextRequest) {
       if (!activeChains.length || emitted.length >= PAGE_SIZE) break;
       if (round > 0 && Date.now() - startedAt > TIME_BUDGET_MS) break;
 
-      // each chain hits its own Blockscout host, so throttle per chain and run
-      // the chains in parallel
-      const streams = (
-        await Promise.all(
-          activeChains.map((chainId) =>
-            throttledAll(
-              addresses.flatMap((account) =>
-                ACTIONS.map((action) => () => fetchStream(chainId, account, action, cursor![chainId].endblock)),
-              ),
-            ),
+      const fetched = await throttledAll(
+        activeChains.flatMap((chainId) =>
+          addresses.flatMap((account) =>
+            DIRECTIONS.map((direction) => () => fetchStream(chainId, account, direction, cursor![chainId].endblock)),
           ),
-        )
-      ).flat();
+        ),
+      );
 
-      if (streams.every((s) => s.failed)) {
+      // With one direction missing a swap would look like a plain transfer, so
+      // drop the whole chain for this round and retry it on the next page
+      const failedChains = new Set(fetched.filter((s) => s.failed).map((s) => s.chainId));
+      if (activeChains.every((chainId) => failedChains.has(chainId))) {
+        // keep what earlier rounds produced
+        if (emitted.length) break;
         throw new Error('all upstream requests failed');
       }
+      const streams = fetched.filter((s) => !failedChains.has(s.chainId));
 
       const rows = buildRows(streams.flatMap((s) => s.transfers)).filter(
         (row) => !cursor![row.chainId].exclude.includes(row.id) && !emittedIds.has(row.id),
@@ -317,10 +303,11 @@ export async function GET(req: NextRequest) {
 
       // Rows are only safe to emit if every stream that still has unfetched
       // history has been fetched at least that far back; otherwise ordering
-      // across accounts/chains could be wrong.
+      // across accounts/chains could be wrong. The frontier itself is excluded:
+      // a transaction there may have been cut off by the page boundary.
       const frontier = Math.max(0, ...streams.filter((s) => s.full).map((s) => s.oldestTimestamp));
       const sorted = rows
-        .filter((row) => row.timestamp >= frontier)
+        .filter((row) => row.timestamp > frontier)
         .sort(
           (a, b) =>
             b.timestamp - a.timestamp ||
@@ -339,9 +326,9 @@ export async function GET(req: NextRequest) {
       const nextCursor: Cursor = { ...cursor };
       let progressed = false;
       for (const chainId of activeChains) {
+        if (failedChains.has(chainId)) continue;
         const prev = cursor[chainId];
         const chainStreams = streams.filter((s) => s.chainId === chainId);
-        const chainFailed = chainStreams.some((s) => s.failed);
         const chainRows = rows.filter((row) => row.chainId === chainId);
         const chainEmitted = chainRows.filter((row) => emittedIds.has(row.id));
 
@@ -353,17 +340,8 @@ export async function GET(req: NextRequest) {
         ];
 
         if (!candidates.length) {
-          if (!chainFailed) {
-            nextCursor[chainId] = { ...prev, done: true };
-            continue;
-          }
-          // a stream failed, so the chain may have more history than we saw;
-          // keep it open and resume just below what was emitted
-          if (!chainEmitted.length) {
-            nextCursor[chainId] = prev;
-            continue;
-          }
-          candidates.push(Math.min(...chainEmitted.map((row) => row.blockNumber)));
+          nextCursor[chainId] = { ...prev, done: true };
+          continue;
         }
 
         const endblock = Math.max(...candidates);
@@ -378,11 +356,8 @@ export async function GET(req: NextRequest) {
       // Safety valve: identical cursor and nothing emitted means another round
       // would fetch the exact same data — stop instead of looping forever.
       if (!progressed && roundEmitted.length === 0) {
-        if (streams.some((s) => s.failed)) {
-          // transient upstream trouble: return what we have, retry on next page
-          cursor = nextCursor;
-          break;
-        }
+        // transient upstream trouble: return what we have, retry on next page
+        if (failedChains.size) break;
         for (const chainId of activeChains) nextCursor[chainId] = { ...nextCursor[chainId], done: true };
       }
 
